@@ -17,6 +17,7 @@ import laundry.model.User;
 
 // Fills the database with fake data so the timeline, tables and charts can be tried quickly:
 // 8 demo users, about 10 days of past bookings (with usage logs), and a few upcoming bookings.
+// Loading again keeps the users and history, and replaces the upcoming bookings based on the current time.
 public class DemoData {
 
     public static final String DEMO_PASSWORD = "demo123";
@@ -50,18 +51,26 @@ public class DemoData {
     // Returns null on success, otherwise a message to show to the Admin
     public static String load() {
         try (Connection conn = DBConnection.getConnection()) {
-            if (demoExists(conn)) return "Demo data is already loaded.";
+            boolean reload = demoExists(conn);
             conn.setAutoCommit(false);
             try {
-                List<Integer> userIds = insertUsers(conn);
+                List<Integer> userIds = reload ? readDemoUsers(conn) : insertUsers(conn);
+                if (userIds.size() < 2) {
+                    conn.rollback();
+                    return "The demo users were deleted. Delete laundry.db and load again.";
+                }
                 List<int[]> machines = readMachines(conn);   // each: {machine id, cycle minutes}
                 if (machines.isEmpty()) {
                     conn.rollback();
                     return "There are no machines to book.";
                 }
                 Random random = new Random(42);   // fixed seed: the same demo data every time
-                insertPastBookings(conn, userIds, machines, random);
-                insertUpcomingBookings(conn, userIds, machines, random);
+                if (reload) {
+                    removeOldUpcoming(conn, userIds);
+                } else {
+                    insertPastBookings(conn, userIds, machines, random);
+                }
+                insertUpcomingBookings(conn, userIds, readActiveMachines(conn), random);
                 conn.commit();
                 return null;
             } catch (SQLException e) {
@@ -81,6 +90,62 @@ public class DemoData {
                 return rs.next() && rs.getInt(1) > 0;
             }
         }
+    }
+
+    private static List<Integer> readDemoUsers(Connection conn) throws SQLException {
+        List<Integer> ids = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT user_id FROM users WHERE username = ? AND is_deleted = 0")) {
+            for (String[] u : USERS) {
+                ps.setString(1, u[0]);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) ids.add(rs.getInt(1));
+                }
+            }
+        }
+        return ids;
+    }
+
+    // Soft deletes the demo users' unfinished bookings before new ones are added
+    private static void removeOldUpcoming(Connection conn, List<Integer> userIds) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(
+                "UPDATE bookings SET is_deleted = 1 WHERE user_id = ? AND status IN (?, ?)")) {
+            for (int userId : userIds) {
+                ps.setInt(1, userId);
+                ps.setString(2, Booking.STATUS_BOOKED);
+                ps.setString(3, Booking.STATUS_IN_USE);
+                ps.executeUpdate();
+            }
+        }
+    }
+
+    // Upcoming bookings must not use a machine that is under maintenance
+    private static List<int[]> readActiveMachines(Connection conn) throws SQLException {
+        List<int[]> list = new ArrayList<>();
+        try (Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery("SELECT machine_id, cycle_min FROM machines "
+                     + "WHERE is_deleted = 0 AND status = 'Active' ORDER BY machine_id")) {
+            while (rs.next()) list.add(new int[]{rs.getInt(1), rs.getInt(2)});
+        }
+        return list;
+    }
+
+    // Unfinished bookings already in the database (for example made by real users)
+    private static List<Slot> readTakenSlots(Connection conn) throws SQLException {
+        List<Slot> list = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement(
+                "SELECT machine_id, start_time, end_time FROM bookings "
+                        + "WHERE is_deleted = 0 AND status IN (?, ?)")) {
+            ps.setString(1, Booking.STATUS_BOOKED);
+            ps.setString(2, Booking.STATUS_IN_USE);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    list.add(new Slot(rs.getInt(1), DateTimeUtil.fromText(rs.getString(2)),
+                            DateTimeUtil.fromText(rs.getString(3))));
+                }
+            }
+        }
+        return list;
     }
 
     private static List<Integer> insertUsers(Connection conn) throws SQLException {
@@ -167,22 +232,27 @@ public class DemoData {
     private static void insertUpcomingBookings(Connection conn, List<Integer> userIds,
                                                List<int[]> machines, Random random) throws SQLException {
         LocalDateTime now = LocalDateTime.now().withSecond(0).withNano(0);
-        List<Slot> planned = new ArrayList<>();
+        List<Slot> planned = readTakenSlots(conn);
+        if (machines.isEmpty()) return;
 
         // One booking that is in use right now (only during opening hours)
         if (now.getHour() > BookingController.OPEN_HOUR && now.getHour() < BookingController.CLOSE_HOUR - 2) {
             int[] machine = machines.get(Math.min(2, machines.size() - 1));
             LocalDateTime start = now.minusMinutes(10);
             LocalDateTime end = start.plusMinutes(machine[1]);
-            insertBooking(conn, userIds.get(0), machine[0], start, end, Booking.STATUS_IN_USE, start);
-            planned.add(new Slot(machine[0], start, end));
+            if (!overlaps(planned, machine[0], start, end)) {
+                insertBooking(conn, userIds.get(0), machine[0], start, end, Booking.STATUS_IN_USE, start);
+                planned.add(new Slot(machine[0], start, end));
+            }
         }
 
         // A few Booked bookings, each for a different user (the rule is max 2 per user)
         int placed = 0;
         for (int attempt = 0; attempt < 300 && placed < UPCOMING_BOOKINGS; attempt++) {
             int[] machine = machines.get(random.nextInt(machines.size()));
-            LocalDate day = LocalDate.now().plusDays(random.nextInt(3));
+            // The first three are for today if there is still room, so the timeline is not empty
+            int offset = (placed < 3 && attempt < 150) ? 0 : random.nextInt(3);
+            LocalDate day = LocalDate.now().plusDays(offset);
             int slots = (BookingController.CLOSE_HOUR - BookingController.OPEN_HOUR) * 60 / 5;
             LocalDateTime start = day.atTime(BookingController.OPEN_HOUR, 0)
                     .plusMinutes(5L * random.nextInt(slots));
